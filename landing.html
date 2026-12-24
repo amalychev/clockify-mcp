@@ -344,7 +344,7 @@
         {
           "@type": "Question",
           "name": "Where does my API key go?",
-          "acceptedAnswer": { "@type": "Answer", "text": "It travels as a header with each request and is used to call Clockify. The service keeps no accounts, no database and writes nothing to disk. If your policy forbids credentials passing through someone else's host, run the container yourself — it is the same code." }
+          "acceptedAnswer": { "@type": "Answer", "text": "It travels as a header with each request and is used to call Clockify. Sent that way it is never stored. If you sign in through a claude.ai connector, the key is kept encrypted on the server until the connection goes unused for 30 days. If your policy forbids credentials passing through someone else's host, run the container yourself — it is the same code." }
         },
         {
           "@type": "Question",
@@ -440,7 +440,7 @@
       <div class="card">
         <div class="n">02</div>
         <h4>You paste your Clockify API key</h4>
-        <p>It travels as one header with each request. The service holds no accounts and stores nothing between calls.</p>
+        <p>It travels as one header with each request. Sent this way, nothing is stored between calls. In claude.ai you sign in once on a page instead.</p>
       </div>
       <div class="card">
         <div class="n">03</div>
@@ -797,8 +797,10 @@
 
     <h3>What the service keeps</h3>
     <p class="muted">
-      Nothing. No accounts, no database, nothing written to disk. Your key and the data it fetches pass
-      through in one request and are gone when it ends; the server talks to exactly two parties, your
+      Sent as a header, your key is not stored: it and the data it fetches pass through in one request
+      and are gone when it ends. A claude.ai connector cannot send headers, so signing in from there
+      keeps the key on the server, encrypted, until the connection goes unused for 30 days. The data
+      is never kept. The server talks to exactly two parties, your
       assistant and Clockify. Whatever the assistant reads does, of course, become part of your
       conversation with it — the same as pasting it yourself. If your policy forbids credentials
       leaving your network, <a href="#selfhost">run your own copy</a>; it is the same code.
@@ -930,8 +932,9 @@
 
     <details>
       <summary>Where does my API key go?</summary>
-      <p>It travels as a header with each request and is used to call Clockify. The service keeps no
-      accounts, no database and writes nothing to disk. If your policy forbids credentials passing
+      <p>It travels as a header with each request and is used to call Clockify. Sent that way
+      it is never stored. If you sign in through a claude.ai connector, the key is kept encrypted on the
+      server until the connection goes unused for 30 days. If your policy forbids credentials passing
       through someone else's host, run the container yourself — it is the same code.</p>
     </details>
 

@@ -1,3 +1,6 @@
+volumes:
+  oauth_data:
+
 services:
   app:
     build: .
@@ -9,6 +12,8 @@ services:
       MCP_TRANSPORT: http
       PORT: 8080
       HOST: 0.0.0.0
+    volumes:
+      - oauth_data:/data
     expose:
       - "8080"
     networks:

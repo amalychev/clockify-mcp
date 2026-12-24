@@ -36,6 +36,11 @@ function runHttp(): void {
       ? `restricted to: ${options.allowedInstances.join(", ")}`
       : "any public Clockify host may be targeted; private addresses are refused",
   );
+  log(
+    options.oauth
+      ? `OAuth sign-in enabled, API keys stored encrypted in ${options.oauth.dataDir}`
+      : "OAuth sign-in disabled: OAUTH_ENCRYPTION_KEY is not set",
+  );
 }
 
 async function main(): Promise<void> {

@@ -3,13 +3,23 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { ClockifyClient, ClockifyError } from "./clockify-client.js";
 import { ConfigError, normalizeApiUrl, resolveConfig, type Config } from "./config.js";
+import { header, publicOrigin, readRaw, sendJson } from "./http-util.js";
+import { OAuthServer, oauthOptionsFromEnv, type OAuthOptions } from "./oauth.js";
+import { isOwnToken, type ClockifyCredentials } from "./oauth-store.js";
 import { buildServer } from "./server.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+/** Someone is watching the sign-in page load, so give up sooner than a tool call would. */
+const SIGN_IN_TIMEOUT_MS = 20_000;
 
-/** Hostnames that must never be reachable from a hosted deployment (SSRF guard). */
-const PRIVATE_HOST = /^(localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?|.*\.internal|.*\.local)$/i;
+/**
+ * Hostnames that must never be reachable from a hosted deployment (SSRF guard).
+ * The pattern is anchored at both ends, so every prefix needs its own `.*`.
+ */
+const PRIVATE_HOST =
+  /^(localhost|.*\.localhost|0\.0\.0\.0|127\..*|10\..*|192\.168\..*|169\.254\..*|172\.(1[6-9]|2\d|3[01])\..*|\[::1?\]|\[::ffff:.*|\[f[cd][0-9a-f]{2}:.*|\[fe[89ab][0-9a-f]:.*|localhost\.localdomain|.*\.internal|.*\.local|.*\.lan|.*\.home\.arpa)$/i;
 
 /**
  * Files served next to the landing page: icons, the web manifest and the social
@@ -46,6 +56,8 @@ export interface HttpOptions {
     timeZone?: string;
     timeoutMs?: string;
   };
+  /** Sign-in for clients that cannot send headers. Off unless an encryption key is set. */
+  oauth?: OAuthOptions;
 }
 
 export function httpOptionsFromEnv(env: NodeJS.ProcessEnv = process.env): HttpOptions {
@@ -69,12 +81,8 @@ export function httpOptionsFromEnv(env: NodeJS.ProcessEnv = process.env): HttpOp
       timeZone: env.CLOCKIFY_TIMEZONE,
       timeoutMs: env.CLOCKIFY_TIMEOUT_MS,
     },
+    oauth: oauthOptionsFromEnv(env),
   };
-}
-
-function header(req: IncomingMessage, name: string): string | undefined {
-  const value = req.headers[name];
-  return Array.isArray(value) ? value[0] : value;
 }
 
 /**
@@ -112,8 +120,81 @@ export function configFromRequest(req: IncomingMessage, options: HttpOptions): C
   return config;
 }
 
+/**
+ * The same config from what the sign-in page stored. The address always comes
+ * from there, never from a header: the stored key must not be sent elsewhere.
+ * The other headers may only narrow access further.
+ */
+export function configFromCredentials(
+  credentials: ClockifyCredentials,
+  options: HttpOptions,
+  req?: IncomingMessage,
+): Config {
+  const { defaults } = options;
+  const on = (value: string | undefined) => value?.trim().toLowerCase() === "true";
+  const fromHeader = (name: string) => req && configHeader(req, name);
+  const lockedHere = on(defaults.workspaceLock);
+  const config = resolveConfig({
+    apiKey: credentials.apiKey,
+    apiUrl: credentials.url ?? defaults.apiUrl,
+    workspaceId: (lockedHere ? undefined : fromHeader("x-clockify-workspace-id")) ?? defaults.workspaceId,
+    workspaceLock: String(lockedHere || on(fromHeader("x-clockify-workspace-lock"))),
+    projectId: fromHeader("x-clockify-project-id") ?? defaults.projectId,
+    readOnly: String(credentials.readOnly || on(defaults.readOnly) || on(fromHeader("x-clockify-read-only"))),
+    timeZone: fromHeader("x-clockify-timezone") ?? defaults.timeZone,
+    timeoutMs: defaults.timeoutMs,
+  });
+
+  assertInstanceAllowed(config.apiUrl, options);
+  return config;
+}
+
+/** Bearer token issued by the sign-in page, unless the request brings a Clockify key in its header. */
+function oauthToken(req: IncomingMessage): string | undefined {
+  if (configHeader(req, "x-clockify-key")) return undefined;
+  const token = bearerToken(req);
+  return token && isOwnToken(token) ? token : undefined;
+}
+
+/**
+ * Proves the key from the sign-in page. Whatever the address answers is
+ * described, never quoted: anyone can open that page, and it must not become a
+ * way to read other sites through this server.
+ */
+async function verifyLogin(credentials: ClockifyCredentials, options: HttpOptions): Promise<void> {
+  if (credentials.url) {
+    const address = normalizeApiUrl(credentials.url);
+    const url = URL.canParse(address) ? new URL(address) : undefined;
+    if (!url || url.username || url.password || url.search || url.hash) {
+      throw new ConfigError("Enter just the Clockify address, such as https://api.clockify.me, or leave it empty.");
+    }
+  }
+  const config = configFromCredentials(credentials, options);
+  const { host } = new URL(config.apiUrl);
+
+  const client = new ClockifyClient({ ...config, timeoutMs: Math.min(config.timeoutMs, SIGN_IN_TIMEOUT_MS) });
+  let response: Response;
+  try {
+    response = await client.fetchRaw(client.url("/user"), { redirect: "manual" });
+  } catch (error) {
+    if (!(error instanceof ClockifyError)) throw error;
+    throw new ConfigError(`Could not reach ${host}. Check the address, or try again in a moment.`);
+  }
+
+  const { status } = response;
+  if (status === 401 || status === 403) {
+    void response.body?.cancel();
+    throw new ConfigError(`${host} did not accept this API key. It may be mistyped or replaced by a newer one.`);
+  }
+  const user = response.ok ? ((await response.json().catch(() => undefined)) as { id?: unknown } | undefined) : undefined;
+  if (!response.ok) void response.body?.cancel();
+  if (typeof user?.id !== "string") {
+    throw new ConfigError(`${host} did not answer like Clockify (HTTP ${status}). Check the address.`);
+  }
+}
+
 function assertInstanceAllowed(apiUrl: string, options: HttpOptions): void {
-  const host = new URL(apiUrl).hostname.toLowerCase();
+  const host = new URL(apiUrl).hostname.toLowerCase().replace(/\.$/, "");
 
   if (options.allowedInstances.length > 0) {
     const allowed = options.allowedInstances.some(
@@ -137,14 +218,7 @@ function assertInstanceAllowed(apiUrl: string, options: HttpOptions): void {
 }
 
 async function readBody(req: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += (chunk as Buffer).length;
-    if (size > MAX_BODY_BYTES) throw new Error("Request body too large");
-    chunks.push(chunk as Buffer);
-  }
-  const raw = Buffer.concat(chunks).toString("utf8");
+  const raw = await readRaw(req, MAX_BODY_BYTES);
   if (!raw) return undefined;
   return JSON.parse(raw);
 }
@@ -157,18 +231,6 @@ async function landingModified(landingPath: string): Promise<string> {
   } catch {
     return new Date().toISOString().slice(0, 10);
   }
-}
-
-/**
- * Public origin of this deployment, as seen by the visitor. Taken from the
- * request rather than configuration so that a self-hosted copy advertises its
- * own address in robots.txt and sitemap.xml instead of the reference one.
- */
-function publicOrigin(req: IncomingMessage): string {
-  const forwarded = header(req, "x-forwarded-proto")?.split(",")[0].trim();
-  const host = header(req, "x-forwarded-host") ?? header(req, "host") ?? "localhost";
-  const protocol = forwarded ?? (host.startsWith("localhost") || host.startsWith("127.") ? "http" : "https");
-  return `${protocol}://${host}`;
 }
 
 function sendText(
@@ -186,15 +248,6 @@ function sendText(
     "X-Content-Type-Options": "nosniff",
   });
   res.end(req.method === "HEAD" ? undefined : payload);
-}
-
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, {
-    "Content-Type": "application/json",
-    "Content-Length": Buffer.byteLength(payload),
-  });
-  res.end(payload);
 }
 
 /** JSON-RPC shaped error so MCP clients surface the reason instead of "connection failed". */
@@ -215,20 +268,24 @@ function applyCors(req: IncomingMessage, res: ServerResponse): void {
       "X-Clockify-Key, X-Clockify-Url, X-Clockify-Workspace-Id, X-Clockify-Workspace-Lock, " +
       "X-Clockify-Project-Id, X-Clockify-Read-Only, X-Clockify-Timezone, X-Clockify-Auth-Type",
   );
-  res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id");
+  res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate");
   res.setHeader("Access-Control-Max-Age", "86400");
 }
 
 /**
  * Starts the hosted endpoint: the landing page on `/` and a stateless MCP
- * endpoint on `/mcp`, where every request carries its own API key.
+ * endpoint on `/mcp`, where every request carries its own API key or a
+ * token from the OAuth sign-in that stands for it.
  */
 export function startHttpServer(
   options: HttpOptions,
   log: (message: string) => void,
 ): ReturnType<typeof createServer> {
+  const oauth =
+    options.oauth && new OAuthServer(options.oauth, (credentials) => verifyLogin(credentials, options), log);
+
   const server = createServer((req, res) => {
-    void handle(req, res, options, log).catch((error: unknown) => {
+    void handle(req, res, options, oauth, log).catch((error: unknown) => {
       log(`unhandled: ${(error as Error).message}`);
       if (!res.headersSent) sendRpcError(res, 500, "Internal server error");
     });
@@ -244,6 +301,7 @@ async function handle(
   req: IncomingMessage,
   res: ServerResponse,
   options: HttpOptions,
+  oauth: OAuthServer | undefined,
   log: (message: string) => void,
 ): Promise<void> {
   applyCors(req, res);
@@ -253,6 +311,8 @@ async function handle(
     res.writeHead(204).end();
     return;
   }
+
+  if (oauth && (await oauth.handle(req, res, url))) return;
 
   if (url.pathname === "/health") {
     sendJson(res, 200, { status: "ok" });
@@ -281,6 +341,7 @@ async function handle(
         [
           "User-agent: *",
           "Disallow: /mcp",
+          "Disallow: /oauth/",
           "Disallow: /health",
           "",
           `Sitemap: ${publicOrigin(req)}/sitemap.xml`,
@@ -348,15 +409,28 @@ async function handle(
     return;
   }
 
+  const unauthorized = (message: string, invalidToken = false) => {
+    if (oauth) res.setHeader("WWW-Authenticate", oauth.challenge(req, invalidToken));
+    sendRpcError(res, 401, message);
+  };
+
+  const token = oauth && oauthToken(req);
+  const credentials = token ? await oauth.credentialsFor(token) : undefined;
+  if (token && !credentials) {
+    unauthorized("The access token is invalid or has expired. Sign in again.", true);
+    return;
+  }
+
   let config: Config;
   try {
-    config = configFromRequest(req, options);
+    config = credentials ? configFromCredentials(credentials, options, req) : configFromRequest(req, options);
   } catch (error) {
     const message =
       error instanceof ConfigError
         ? error.message
         : `Invalid configuration: ${(error as Error).message}`;
-    sendRpcError(res, error instanceof ConfigError ? 401 : 400, message);
+    if (error instanceof ConfigError) unauthorized(message);
+    else sendRpcError(res, 400, message);
     return;
   }
 

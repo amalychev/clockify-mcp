@@ -64,6 +64,15 @@ way; see [Hosted mode](#hosted-mode) for the full header list.
 Keep the file out of version control, or write `"X-Clockify-Key": "${CLOCKIFY_API_KEY}"` — Claude
 Code and Cursor substitute environment variables, so the secret stays in your shell.
 
+### claude.ai, Claude Desktop and mobile
+
+These add a server by URL and cannot send headers, so they sign in instead: **Settings →
+Connectors → Add custom connector**, paste `https://clockify-mcp.webapace.ink/mcp`, press
+**Connect** and enter your API key. Tick *Read only* to let the assistant look but not log. Leave
+the OAuth client id and secret empty — the client registers itself.
+
+This way the server does keep your key, encrypted; see [OAuth sign-in](#oauth-sign-in).
+
 Two things worth knowing when a change appears to do nothing:
 
 - In Claude Code an entry added to the **local** scope (kept in `~/.claude.json`) takes precedence
@@ -225,14 +234,15 @@ Start the HTTP transport with `MCP_TRANSPORT=http` (or `--http`). It serves:
 |---|---|
 | `GET /` | the landing page (`landing.html`, or `LANDING_PATH`) |
 | `POST /mcp` | the MCP endpoint, stateless — one server instance per request |
+| `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/*` | OAuth sign-in, when enabled |
 | `GET /health` | liveness probe |
 | `GET /robots.txt`, `/sitemap.xml` | generated per request from the `Host` header, so a self-hosted copy advertises its own address |
 | `GET /favicon.ico`, `/favicon.svg`, `/apple-touch-icon.png`, `/icon-192.png`, `/icon-512.png`, `/og-image.png`, `/site.webmanifest` | static files from `assets/` (or `ASSETS_PATH`), cached for a week |
 
 `GET /index.html` redirects to `/` so the page has a single canonical address.
 
-Every request carries its own credentials, so one deployment serves many people without holding
-state:
+Every request carries its own credentials — these headers, or a token from the
+[OAuth sign-in](#oauth-sign-in) — so one deployment serves many people:
 
 | Header | Maps to | Notes |
 |---|---|---|
@@ -268,6 +278,37 @@ runs in.
 docker build -t clockify-mcp .
 docker run -p 8080:8080 clockify-mcp
 ```
+
+### OAuth sign-in
+
+For clients that only take a URL. It is off until a key is set:
+
+```bash
+openssl rand -hex 32    # goes into .env as OAUTH_ENCRYPTION_KEY
+```
+
+| Variable | Default | Description |
+|---|---|---|
+| `OAUTH_ENCRYPTION_KEY` | — | 32 bytes, hex or base64. Changing it signs everyone out, and connectors have to be added again |
+| `OAUTH_DATA_DIR` | `./data`, `/data` in Docker | Where sign-ins are kept. Needs a volume to survive a deploy; `docker-compose.yml` and `deploy.sh` set one up |
+| `MCP_PUBLIC_URL` | from the request | Public origin, such as `https://clockify-mcp.example.com` |
+| `OAUTH_REDIRECT_URIS` | — | Extra redirect URIs, for clients other than Claude |
+
+The flow is OAuth 2.1 with dynamic client registration and mandatory PKCE (S256). The sign-in page
+checks the key with a call to Clockify before issuing anything.
+
+- **On disk:** one file per sign-in, with the credentials under AES-256-GCM and the tokens issued
+  here as hashes only. The key lives in the environment, not in that directory.
+- **Lifetime:** access tokens last an hour, refresh tokens 30 days from the last use and are
+  replaced each time. A sign-in nobody uses is deleted after that.
+- **Redirects:** only Claude's callback and `http://localhost` are accepted by default. Registration
+  is open, so this is what stops a stranger from using the sign-in page to collect access.
+- **Precedence:** `X-Clockify-Key` wins over a sign-in, and `Authorization: Bearer <key>` works as
+  before. With a sign-in, `X-Clockify-Url` is ignored, while the workspace, project, time zone and
+  read-only headers still apply and can only narrow access.
+
+Do not combine it with `CLOCKIFY_API_KEY` in the server's environment: that answers anonymous requests,
+so no client would ever be asked to sign in.
 
 ### Deploying
 
@@ -313,8 +354,8 @@ The page carries a description, canonical URL, Open Graph and Twitter cards, and
 replaced in `landing.html` — `robots.txt` and `sitemap.xml` already follow the request host.
 
 Because the endpoint accepts API keys from callers, put it behind TLS and treat access logs
-accordingly. The server itself keeps nothing: no sessions, no storage, one throwaway server instance
-per request.
+accordingly. With headers the server keeps nothing; with OAuth it keeps the API keys encrypted, and
+whoever runs the host holds the encryption key.
 
 ---
 
@@ -437,6 +478,10 @@ src/
   clockify-client.ts   HTTP, pagination, errors, workspace resolution and lock
   server.ts            builds the MCP server and registers every tool module
   http.ts              hosted transport: landing page, static assets, /mcp
+  http-util.ts         request and response helpers
+  oauth.ts             OAuth endpoints: metadata, registration, sign-in, tokens
+  oauth-page.ts        the sign-in page
+  oauth-store.ts       encryption and storage of signed-in API keys
   index.ts             entry point, picks stdio or HTTP
   tools/
     helpers.ts         defineTool, shared argument shapes, read-only guard
